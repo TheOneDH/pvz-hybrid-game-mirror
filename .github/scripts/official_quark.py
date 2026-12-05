@@ -145,7 +145,7 @@ class Quark:
         return digest.hexdigest()
 
 
-def official_reference(version, claimed_size=None, output=None):
+def official_reference(version, output):
     cookie = os.getenv("QUARK_VERIFY_COOKIE", "").strip()
     if not cookie:
         return None
@@ -156,9 +156,6 @@ def official_reference(version, claimed_size=None, output=None):
             shares = list(dict.fromkeys(SHARE.findall(response.read(2 * 1024 * 1024).decode("utf-8"))))
         quark = Quark(cookie)
         share, stoken, item = quark.official_file(shares[:12], version)
-        if claimed_size is not None and claimed_size != item["size"]:
-            # The provider's size is enough to reject a wrong-sized candidate.
-            return {"size": item["size"], "sha256": None}
         folder = quark.api("file", {"pdir_fid": "0", "file_name": "_pvz_verify_" + uuid.uuid4().hex,
                                     "dir_path": "", "dir_init_lock": False})["fid"]
         try:

@@ -2,18 +2,13 @@ name: 校验并发布游戏更新包
 
 on:
   repository_dispatch:
-    types: [mirror-package-uploaded]
-  schedule:
-    - cron: '17,47 * * * *'
+    types: [official-release-check]
   workflow_dispatch:
     inputs:
       verify_official_download:
         description: 下载并检验当前官方包，不改动 Release
         type: boolean
         default: false
-  push:
-    paths:
-      - 'trusted/*.json'
 
 permissions:
   contents: write

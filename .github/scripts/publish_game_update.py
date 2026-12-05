@@ -2,7 +2,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import tempfile
 from pathlib import Path
 from urllib.error import HTTPError
@@ -13,11 +12,8 @@ from zipfile import ZipFile
 from official_quark import ReferenceUnavailable, latest_pc_version, official_reference
 
 
-PART_SIZE = 32 * 1024 * 1024
 VERSION = r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2,3}"
-CANDIDATE = re.compile(rf"candidate-v({VERSION})-[0-9a-f]{{24}}\Z")
 GAME_TAG = re.compile(rf"v({VERSION})\Z")
-PART_NAME = re.compile(r"part-[0-9]{2}\.bin\Z")
 OFFICIAL_DRAFT = "Created from the official PC download by GitHub Actions."
 
 
@@ -59,33 +55,6 @@ def approval(version):
     return data
 
 
-def automatic_approval(draft, version):
-    lines = (draft.get("body") or "").splitlines()
-    if len(lines) != 3 or lines[0] != f"OmniMod upload {version}" or not re.fullmatch(r"[0-9]{1,10}", lines[1]):
-        return None
-    size = int(lines[1])
-    if not 0 < size < 2 ** 31 or not re.fullmatch(r"[0-9a-f]{64}", lines[2]):
-        return None
-    assets = {asset["name"]: asset for asset in pages(f"releases/{draft['id']}/assets")}
-    filename = f"pvz-hybrid-windows-{version}.zip"
-    if not assets.get(filename) and not all(
-        (part := assets.get(f"part-{index:02d}.bin")) is not None and part.get("state") == "uploaded" and
-        part.get("size") == min(PART_SIZE, size - offset)
-        for index, offset in enumerate(range(0, size, PART_SIZE))
-    ):
-        return None
-    try:
-        return official_reference(version, size)
-    except ReferenceUnavailable as error:
-        print(f"Could not verify Windows {version}: {error}")
-        return None
-
-
-def copy_asset(asset, output):
-    with request("https://api.github.com", f"releases/assets/{asset['id']}", accept="application/octet-stream") as data:
-        shutil.copyfileobj(data, output, length=1024 * 1024)
-
-
 def upload_asset(release, file, content_type, sha256=None):
     url = f"releases/{release}/assets?" + urlencode({"name": file.name})
     headers = {"Content-Type": content_type, "Content-Length": str(file.stat().st_size)}
@@ -114,9 +83,6 @@ def complete_release(release_id, version, size, sha, assets, directory):
         api(f"releases/assets/{old['id']}", "DELETE")
     upload_asset(release_id, manifest, "application/json")
 
-    for name, asset in assets.items():
-        if PART_NAME.fullmatch(name):
-            api(f"releases/assets/{asset['id']}", "DELETE")
     api(f"releases/{release_id}", "PATCH", {
         "tag_name": f"v{version}",
         "name": f"植物大战僵尸杂交版 Windows {version}",
@@ -172,83 +138,11 @@ def mirror_official_latest(releases, published, verify_only=False):
     return tag
 
 
-def publish(release, version, trusted, candidate):
-    release_id = release["id"]
-    size, sha = trusted["size"], trusted["sha256"]
-    if candidate and (release.get("body") or "").splitlines() != [f"OmniMod upload {version}", str(size), sha]:
-        print(f"Discarding candidate for {version}: claim does not match the trusted checksum")
-        api(f"releases/{release_id}", "DELETE")
-        return False
-
-    filename = f"pvz-hybrid-windows-{version}.zip"
-    assets = {asset["name"]: asset for asset in pages(f"releases/{release_id}/assets")}
-    assembled = assets.get(filename)
-    if assembled and assembled["state"] == "starter":
-        api(f"releases/assets/{assembled['id']}", "DELETE")
-        assembled = None
-    if assembled and (assembled["state"] != "uploaded" or assembled["size"] != size):
-        raise ValueError(f"Unexpected existing ZIP asset size for {version}")
-
-    sources = [assembled] if assembled else []
-    if not assembled:
-        for index, offset in enumerate(range(0, size, PART_SIZE)):
-            part = assets.get(f"part-{index:02d}.bin")
-            if not part or part["state"] != "uploaded" or part["size"] != min(PART_SIZE, size - offset):
-                print(f"Waiting for all parts of {version}")
-                return False
-            sources.append(part)
-
-    with tempfile.TemporaryDirectory() as directory:
-        archive = Path(directory, filename)
-        with archive.open("wb") as output:
-            for asset in sources:
-                copy_asset(asset, output)
-        with archive.open("rb") as input_file:
-            digest = hashlib.file_digest(input_file, "sha256").hexdigest()
-        if archive.stat().st_size != size or digest != sha:
-            if candidate:
-                print(f"Discarding candidate for {version}: assembled ZIP failed SHA-256 verification")
-                api(f"releases/{release_id}", "DELETE")
-                return False
-            raise ValueError(f"Official ZIP asset failed verification for {version}")
-        if not assembled:
-            upload_asset(release_id, archive, "application/zip", sha)
-        complete_release(release_id, version, size, sha, assets, directory)
-    return True
-
-
 def main():
     releases = list(pages("releases"))
     published = {release["tag_name"] for release in releases if not release["draft"]}
     verify_only = os.getenv("VERIFY_OFFICIAL_DOWNLOAD", "").lower() == "true"
-    if os.environ.get("GITHUB_EVENT_NAME") in {"schedule", "workflow_dispatch"}:
-        result = mirror_official_latest(releases, published, verify_only)
-        if verify_only:
-            return
-        if result:
-            published.add(result)
-    drafts = sorted((release for release in releases if release["draft"]), key=lambda release: release["tag_name"].startswith("candidate-"))
-    for draft in drafts:
-        tag = draft["tag_name"]
-        candidate = CANDIDATE.fullmatch(tag)
-        match = candidate or GAME_TAG.fullmatch(tag)
-        if not match:
-            continue
-        version = match[1]
-        if f"v{version}" in published:
-            continue
-        trusted = approval(version)
-        if not trusted and candidate:
-            trusted = automatic_approval(draft, version)
-        if not trusted:
-            print(f"Windows {version} is waiting for a checksum from the official package")
-            continue
-        if trusted["sha256"] is None:
-            print(f"Discarding candidate for {version}: size does not match the official archive")
-            api(f"releases/{draft['id']}", "DELETE")
-            continue
-        if publish(draft, version, trusted, candidate is not None):
-            published.add(f"v{version}")
+    mirror_official_latest(releases, published, verify_only)
 
 
 if __name__ == "__main__":
