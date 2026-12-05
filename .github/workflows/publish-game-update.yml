@@ -1,0 +1,28 @@
+name: 校验并发布游戏更新包
+
+on:
+  repository_dispatch:
+    types: [mirror-package-uploaded]
+  workflow_dispatch:
+  push:
+    paths:
+      - 'trusted/*.json'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: game-update-publication
+  cancel-in-progress: false
+
+jobs:
+  verify-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/publish_game_update.py
+        env:
+          GH_TOKEN: ${{ github.token }}
