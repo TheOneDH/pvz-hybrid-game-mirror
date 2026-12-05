@@ -107,7 +107,7 @@ def mirror_official_latest(releases, published, verify_only=False):
     filename = f"pvz-hybrid-windows-{version}.zip"
     with tempfile.TemporaryDirectory() as directory:
         archive = Path(directory, filename)
-        with archive.open("wb") as output:
+        with archive.open("w+b") as output:
             trusted = official_reference(version, output=output)
         size, sha = trusted["size"], trusted["sha256"]
         pinned = approval(version)

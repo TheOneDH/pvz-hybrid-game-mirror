@@ -6,8 +6,11 @@ import os
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from http.cookiejar import Cookie, CookieJar
 from http.cookies import CookieError, SimpleCookie
+from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
@@ -128,21 +131,39 @@ class Quark:
         url = ticket.get("download_url", "")
         if urlparse(url).scheme != "https" or ticket.get("size") not in (None, size):
             raise ReferenceUnavailable("Unexpected ticket for the official file")
-        request = Request(url, headers={"User-Agent": AGENT, "Referer": "https://pan.quark.cn/", "Accept-Encoding": "identity"})
-        digest, total = hashlib.sha256(), 0
-        with self.opener.open(request, timeout=45) as response:
-            if response.status != 200:
-                raise ReferenceUnavailable("The official download did not return the complete file")
-            for chunk in iter(lambda: response.read(1024 * 1024), b""):
-                total += len(chunk)
-                if total > size:
-                    raise ReferenceUnavailable("The official download exceeded the published file size")
-                digest.update(chunk)
-                if output is not None:
-                    output.write(chunk)
-        if total != size:
-            raise ReferenceUnavailable("The official download ended before the published file size")
-        return digest.hexdigest()
+        output.truncate(size)
+        write_lock = Lock()
+        span = max(4 * 1024 * 1024, (size + 31) // 32)
+
+        def download_range(start):
+            end = min(start + span, size) - 1
+            pos = start
+            for attempt in range(3):
+                headers = {"User-Agent": AGENT, "Referer": "https://pan.quark.cn/",
+                           "Accept-Encoding": "identity", "Range": f"bytes={pos}-{end}"}
+                try:
+                    with self.opener.open(Request(url, headers=headers), timeout=30) as response:
+                        if response.status != 206 or response.headers.get("Content-Range") != f"bytes {pos}-{end}/{size}":
+                            raise ReferenceUnavailable("Quark returned an unexpected byte range")
+                        while pos <= end:
+                            data = response.read(min(512 * 1024, end - pos + 1))
+                            if not data:
+                                raise OSError("The official download ended before the requested byte range")
+                            with write_lock:
+                                output.seek(pos)
+                                output.write(data)
+                            pos += len(data)
+                    return
+                except (OSError, HTTPException):
+                    if attempt == 2:
+                        raise
+
+        with ThreadPoolExecutor(max_workers=8) as threads:
+            for _ in threads.map(download_range, range(0, size, span)):
+                pass
+        output.flush()
+        output.seek(0)
+        return hashlib.file_digest(output, "sha256").hexdigest()
 
 
 def official_reference(version, output):
@@ -170,5 +191,5 @@ def official_reference(version, output):
         raise
     except HTTPError as error:
         raise ReferenceUnavailable(f"Official source returned HTTP {error.code}") from None
-    except (URLError, TimeoutError, OSError, ValueError, TypeError, KeyError, IndexError, CookieError, AttributeError):
+    except (URLError, TimeoutError, OSError, HTTPException, ValueError, TypeError, KeyError, IndexError, CookieError, AttributeError):
         raise ReferenceUnavailable("The official reference could not be fetched") from None
