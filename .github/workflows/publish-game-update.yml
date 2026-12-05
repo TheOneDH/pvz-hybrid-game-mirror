@@ -3,7 +3,14 @@ name: 校验并发布游戏更新包
 on:
   repository_dispatch:
     types: [mirror-package-uploaded]
+  schedule:
+    - cron: '17,47 * * * *'
   workflow_dispatch:
+    inputs:
+      verify_official_download:
+        description: 下载并检验当前官方包，不改动 Release
+        type: boolean
+        default: false
   push:
     paths:
       - 'trusted/*.json'
@@ -18,7 +25,7 @@ concurrency:
 jobs:
   verify-and-publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
         with:
@@ -26,3 +33,5 @@ jobs:
       - run: python3 .github/scripts/publish_game_update.py
         env:
           GH_TOKEN: ${{ github.token }}
+          QUARK_VERIFY_COOKIE: ${{ secrets.QUARK_VERIFY_COOKIE }}
+          VERIFY_OFFICIAL_DOWNLOAD: ${{ inputs.verify_official_download }}
