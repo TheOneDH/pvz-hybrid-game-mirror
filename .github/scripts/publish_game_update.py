@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
-from official_quark import ReferenceUnavailable, latest_pc_version, official_reference
+from official_quark import ReferenceUnavailable, latest_android_version, latest_pc_version, official_reference
 
 
 VERSION = r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2,3}"
@@ -138,11 +138,77 @@ def mirror_official_latest(releases, published, verify_only=False):
     return tag
 
 
+def mirror_official_android(releases, verify_only=False):
+    if not os.environ.get("QUARK_VERIFY_COOKIE", "").strip():
+        return None
+    version = latest_android_version()
+    tag = f"v{version}"
+    if not GAME_TAG.fullmatch(tag):
+        raise ValueError("Invalid official Android version")
+    filename = f"pvz-hybrid-android-{version}.apk"
+    manifest_name = "game-update-android.json"
+    existing_release = next((r for r in releases if r["tag_name"] == tag and not r["draft"]), None)
+    if existing_release and not verify_only:
+        existing_assets = {a["name"]: a for a in pages(f"releases/{existing_release['id']}/assets")}
+        if filename in existing_assets and manifest_name in existing_assets:
+            print(f"The latest official Android version {version} already has a mirror")
+            return None
+    with tempfile.TemporaryDirectory() as directory:
+        apk_path = Path(directory, filename)
+        with apk_path.open("w+b") as output:
+            trusted = official_reference(version, output=output, platform="android")
+        size, sha = trusted["size"], trusted["sha256"]
+        if apk_path.stat().st_size != size:
+            raise ValueError(f"The official APK for {version} disagrees with the expected size")
+        with ZipFile(apk_path) as bundle:
+            names = {entry.filename.replace("\\", "/").lower() for entry in bundle.infolist() if entry.file_size > 0}
+        if "androidmanifest.xml" not in names:
+            raise ValueError("The official APK does not contain AndroidManifest.xml")
+        print(f"Verified official Android {version}: {size} bytes, SHA-256 {sha}")
+        if verify_only:
+            return None
+
+        target = existing_release or next((r for r in releases if r["draft"] and r["tag_name"] == tag), None)
+        if target is None:
+            target = api("releases", "POST", {"tag_name": tag, "draft": False,
+                                              "name": f"植物大战僵尸杂交版 {version}",
+                                              "body": "供全能 Mod 下载的原版更新包（Windows / Android）。SHA-256 已与官方渠道核对。"})
+        release_id = target["id"]
+        assets = {asset["name"]: asset for asset in pages(f"releases/{release_id}/assets")}
+        existing = assets.get(filename)
+        if existing and (existing.get("state"), existing.get("size"), existing.get("digest")) != ("uploaded", size, "sha256:" + sha):
+            api(f"releases/assets/{existing['id']}", "DELETE")
+            existing = None
+        if existing is None:
+            upload_asset(release_id, apk_path, "application/vnd.android.package-archive", sha)
+
+        repo = os.environ["GITHUB_REPOSITORY"]
+        manifest = Path(directory, manifest_name)
+        manifest.write_text(json.dumps({
+            "version": version,
+            "platform": "android-arm64",
+            "size": size,
+            "sha256": sha,
+            "url": f"https://github.com/{repo}/releases/download/v{version}/{filename}",
+        }, indent=2) + "\n", encoding="utf-8")
+        old_m = assets.get(manifest_name)
+        if old_m:
+            api(f"releases/assets/{old_m['id']}", "DELETE")
+        upload_asset(release_id, manifest, "application/json")
+        print(f"Published Android {version}: {size} bytes, SHA-256 {sha}")
+    return tag
+
+
 def main():
     releases = list(pages("releases"))
     published = {release["tag_name"] for release in releases if not release["draft"]}
     verify_only = os.getenv("VERIFY_OFFICIAL_DOWNLOAD", "").lower() == "true"
     mirror_official_latest(releases, published, verify_only)
+    try:
+        releases = list(pages("releases"))
+        mirror_official_android(releases, verify_only)
+    except ReferenceUnavailable as error:
+        print(f"Android mirror skipped: {error}")
 
 
 if __name__ == "__main__":
