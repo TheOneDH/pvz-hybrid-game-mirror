@@ -45,22 +45,46 @@ def latest_pc_version():
         raise ReferenceUnavailable("Could not read the latest PC version from the official API") from None
 
 
-def choose_file(items, version):
+def latest_android_info():
+    try:
+        with build_opener(HTTPSOnlyRedirect()).open(OFFICIAL_VERSION, timeout=20) as response:
+            payload = json.load(response)
+            node = payload.get("android") or payload.get("mobile") or payload.get("pc")
+            parts = version_parts(node["version"])
+            ver = ".".join(map(str, parts if parts[3] else parts[:3]))
+            return ver, str(node.get("url") or "")
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ReferenceUnavailable("Could not read the latest Android version from the official API") from None
+
+
+def latest_android_version():
+    return latest_android_info()[0]
+
+
+def choose_file(items, version, platform="windows"):
     expected = version_parts(version.split("."))
     matches = []
     for item in items:
         name = item.get("file_name", "")
-        if item.get("dir") or not name.lower().endswith(".zip") or not PC_FILE.search(name):
+        if item.get("dir"):
             continue
-        if re.search(r"安卓版|安卓|手机|android|ios|鸿蒙|mac|linux|启动器|编辑器|存档|补丁|增量|patch", name, re.I):
-            continue
+        if platform == "android":
+            if not name.lower().endswith(".apk"):
+                continue
+            if re.search(r"ios|鸿蒙|mac|linux|winlator|模拟器|启动器|编辑器|存档|修改器|补丁|增量|patch", name, re.I):
+                continue
+        else:
+            if not name.lower().endswith(".zip") or not PC_FILE.search(name):
+                continue
+            if re.search(r"安卓版|安卓|手机|android|ios|鸿蒙|mac|linux|启动器|编辑器|存档|补丁|增量|patch", name, re.I):
+                continue
         versions = re.findall(r"(?<![\d.])\d+\.\d+(?:\.\d+){0,2}(?!\d|\.\d)", name)
         size = item.get("size")
         if (any(version_parts(v.split(".")) == expected for v in versions) and type(size) is int and
                 0 < size <= MAX_ARCHIVE_SIZE and item.get("fid") and item.get("share_fid_token")):
             matches.append(item)
     if len(matches) > 1:
-        raise ReferenceUnavailable("The official share lists multiple matching PC archives")
+        raise ReferenceUnavailable(f"The official share lists multiple matching {platform} archives")
     return matches[0] if matches else None
 
 
@@ -94,7 +118,7 @@ class Quark:
             raise ReferenceUnavailable(f"Quark {path} returned code {code if type(code) is int else 'unknown'}")
         return payload.get("data")
 
-    def official_file(self, shares, version):
+    def official_file(self, shares, version, platform="windows"):
         for share in shares:
             try:
                 data = self.api("share/sharepage/token", {"pwd_id": share, "passcode": ""})
@@ -104,10 +128,10 @@ class Quark:
             if not stoken:
                 continue
             listing = self.api("share/sharepage/detail", pwd_id=share, stoken=stoken, pdir_fid="0", _page=1, _size=50)
-            item = choose_file(listing.get("list", []), version)
+            item = choose_file(listing.get("list", []), version, platform=platform)
             if item:
                 return share, stoken, item
-        raise ReferenceUnavailable("No matching PC ZIP on the official download page")
+        raise ReferenceUnavailable(f"No matching {platform} package on the official download page")
 
     def save(self, share, stoken, item, folder):
         task = self.api("share/sharepage/save", {
@@ -166,17 +190,24 @@ class Quark:
         return hashlib.file_digest(output, "sha256").hexdigest()
 
 
-def official_reference(version, output):
+def official_reference(version, output, platform="windows"):
     cookie = os.getenv("QUARK_VERIFY_COOKIE", "").strip()
     if not cookie:
         return None
     try:
-        if latest_pc_version() != version:
-            raise ReferenceUnavailable("The contributed version is no longer the latest official PC version")
+        direct_shares = []
+        if platform == "android":
+            latest, android_url = latest_android_info()
+            direct_shares = SHARE.findall(android_url)
+        else:
+            latest = latest_pc_version()
+        if latest != version:
+            raise ReferenceUnavailable(f"The contributed version is no longer the latest official {platform} version")
         with build_opener(HTTPSOnlyRedirect()).open(OFFICIAL_DOWNLOADS, timeout=20) as response:
-            shares = list(dict.fromkeys(SHARE.findall(response.read(2 * 1024 * 1024).decode("utf-8"))))
+            page_shares = SHARE.findall(response.read(2 * 1024 * 1024).decode("utf-8"))
+        shares = list(dict.fromkeys(direct_shares + page_shares))
         quark = Quark(cookie)
-        share, stoken, item = quark.official_file(shares[:12], version)
+        share, stoken, item = quark.official_file(shares[:12], version, platform=platform)
         folder = quark.api("file", {"pdir_fid": "0", "file_name": "_pvz_verify_" + uuid.uuid4().hex,
                                     "dir_path": "", "dir_init_lock": False})["fid"]
         try:
